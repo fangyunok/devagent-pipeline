@@ -1,188 +1,128 @@
-# devagent-pipeline
+# DevAgent Pipeline · 从需求到代码评审的失败追踪
 
 [![CI](https://github.com/fangyunok/devagent-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/fangyunok/devagent-pipeline/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 
-多智能体「需求 → 编码 → 测试 → 评审」全链路 Pipeline，配套 **Harness + Model 双层评测 Harness** 与 **领域知识库 RAG 闭环**。
+**同样是测试失败，该改需求解析，还是改生成的代码？** 四个 Agent 依次解析需求、生成代码、执行测试、评审变更。每一步都保留输入或产物，便于回看一条需求从哪一步开始偏离预期。
 
-面向真实研发链路（需求 / 缺陷 / QA issue / 历史 MR）建设评测基准：每个环节的产出都是结构化 artifact，测试环节在沙箱中**真实执行**生成代码，评审环节作为质量门禁拦截危险变更；失败案例沿链路归因到「最早引入点」，归因结果自动转为知识库候选条目，形成 **量 → 反馈 → 沉淀 → 再量** 闭环。
+[评测报告](reports/latest/report.md) · [任务与断言](data/eval_tasks.jsonl) · [执行记录](reports/latest/traces.json) · [归因规则](src/devagent/eval/attribution.py) · [知识库候选](reports/latest/knowledge_candidates.md)
 
-零三方依赖、开箱即用；LLM 后端可插拔（内置离线后端复现评测数字，同一套 prompt 一键切换真实模型）。知识库检索走**向量相似度**（可选 FAISS 加速，无 FAISS 自动退化为纯标准库哈希编码）。
+## 从两次失败看归因
 
-## 架构
+[内置离线后端](src/devagent/llm.py)通过规则模拟模型的常见错误。仓库报告中的 8 条开发任务有 6 条达到预期。另两条都在测试阶段触发断言，原因各不相同。
 
-```
-                 ┌──────────────────────────────────────────────┐
-                 │           领域知识库（knowledge_docs/）        │
-                 │   模块地图 · 编码规范 · 踩坑 FAQ（可持续更新）   │
-                 └───────────────▲──────────────────────────────┘
-                                 │ 检索注入（RAG）
- 需求/缺陷/QA issue/历史 MR        │
-        │                       │
-        ▼                       │
- ┌─────────────┐   TaskCard  ┌──┴───────┐  CodeChange  ┌──────────┐
- │ Requirement │ ──────────► │  Coder   │ ───────────► │  Tester  │
- │    Agent    │             │  Agent   │              │  Agent   │
- └─────────────┘             └──────────┘              └────┬─────┘
-      结构化任务卡                代码变更（MR）                │ 沙箱真实执行
-                                                             ▼
-                                                      ┌──────────────┐
-                                                      │ Reviewer     │  问题定位 + 门禁
-                                                      │ Agent        │  （ai-review）
-                                                      └──────┬───────┘
-                                                             ▼
-                              双层评测 Harness（eval/）
-                Model 层：字段级 P/R/F1 · 幻觉 · 弃答 · 注入/身份伪造探针
-                Harness 层：执行通过率 · 评审 P/R · 门禁准确率 · e2e 成功率
-                Retrieval 层：向量检索 Recall@k · MRR
-                                                             │
-                                          失败归因（最早引入点）+ 评测报告
-                                                             ▼
-                                          知识库候选条目 → 合入后重跑对比
-```
+| 任务 | 执行记录 | 优先排查 |
+| --- | --- | --- |
+| [DEF-003](data/eval_tasks.jsonl#L3) 要求写操作留痕 | [任务卡](reports/latest/traces.json#L92-L138)将 `requires_audit_log` 设为 `false`。写入后审计日志为空，评审也没有指出遗漏。 | **需求解析**。模拟后端只识别“审计”，漏掉了“留痕”。 |
+| [QA-005](data/eval_tasks.jsonl#L5) 要求 TTL 为 0 时立即过期 | [任务卡](reports/latest/traces.json#L187-L234)保留了边界条件，但实现只处理正数 TTL，导致 `get("z")` 仍返回旧值。 | **代码生成**。检查过期时间的分支和边界测试。 |
 
-## 快速开始
+[归因模块](src/devagent/eval/attribution.py)先检查预期的审计要求和目标模块，再看测试结果和评审决策。这些规则给出排查起点，遇到新任务仍需结合具体断言和执行记录判断。
+
+## 离线回放
+
+Python 3.10+ 即可运行仓库自带的演示，无需模型密钥或第三方依赖。测试阶段会实际执行代码，默认使用本机子进程，仅用于可信任务。
 
 ```bash
-pip install -e ".[dev]"
-python scripts/run_eval.py --explain 5   # 跑三层评测，报告写入 reports/latest/
-pytest -q                                # 42 条单元/集成测试
+git clone https://github.com/fangyunok/devagent-pipeline.git
+cd devagent-pipeline
+python scripts/run_eval.py --backend mock --explain 5 --out-dir reports/local
 ```
 
-产物：`report.md`（三层指标 + 归因 + 失分样例）、`metrics.json`、`summary.json`（机器可读指标 + 门禁结论）、`traces.json`（全链路 trace）、`trace.jsonl`（结构化事件流水：run_id、各阶段耗时、字段）、`knowledge_candidates.md`（评测反哺的知识候选）。
+打开 `reports/local/report.md`，查找 `DEF-003` 或 `QA-005`。命令显式指定输出目录，保留 [`reports/latest/`](reports/latest/) 下的参考结果。
 
-运行日志输出到 stdout（`DEVAGENT_LOG_LEVEL` 可调级别），全链路事件与耗时落盘为 `trace.jsonl`，用于评测回溯与跨版本耗时对比。
+| 想看什么 | 仓库中的对应文件 |
+| --- | --- |
+| 指标、失分样例和失败归因 | [report.md](reports/latest/report.md) |
+| 运行配置、阈值、通过与否 | [summary.json](reports/latest/summary.json) · [metrics.json](reports/latest/metrics.json) |
+| 逐任务的任务卡、生成代码、执行结果与评审意见 | [traces.json](reports/latest/traces.json) |
+| 按任务 ID 查找阶段事件与耗时 | [trace.jsonl](reports/latest/trace.jsonl) |
+| 供人工审核的改进建议 | [knowledge_candidates.md](reports/latest/knowledge_candidates.md) |
 
-切换真实模型（同一套 prompt 与指标）：
+## 四个阶段如何衔接
+
+[`DevPipeline.run_task`](src/devagent/pipeline.py) 按顺序调用四个 Agent。`expected_card` 和 `expected_issues` 留给评测器使用。
+
+| 阶段 | 处理方式 | 产物 |
+| --- | --- | --- |
+| [需求解析](src/devagent/agents/requirement.py) | 结合原始需求、缺陷单或历史变更与检索到的文档，提取目标模块和验收条件 | `TaskCard` |
+| [代码生成](src/devagent/agents/coder.py) | 结合任务卡、原文与项目规范生成文件，记录检索到的文档 ID | `CodeChange` |
+| [测试执行](src/devagent/agents/tester.py) | 在执行器中运行生成代码和任务自带的 Python 断言 | `TestReport` |
+| [代码评审](src/devagent/agents/reviewer.py) | 对照任务卡和规范给出问题类别、位置、理由及放行决定 | `ReviewReport` |
+
+**执行边界**　测试先于评审。默认的[子进程执行器](src/devagent/sandbox.py)有超时控制，未强制限制内存，也无法为不可信代码提供充分隔离。Docker 后端会禁用容器网络，设置内存和进程数限制。若找不到 `docker` 命令，它会回退到本机子进程。运行不可信输入或真实模型生成的代码前，请准备独立的受控环境并确认实际执行后端。
+
+## 如何理解参考结果
+
+以下数据来自已保存的 [`mock` 运行摘要](reports/latest/summary.json)。模型响应由规则生成，测试由 Python 执行。数字用于说明[评分算法](src/devagent/eval/metrics.py)如何区分不同环节的错误，不能据此判断线上模型表现。
+
+| 评测层 | 数据范围 | 参考结果 |
+| --- | --- | --- |
+| 结构化输出（Model） | [8 条开发任务](data/eval_tasks.jsonl)与 [6 条额外探针](data/model_probes.jsonl)的任务卡 | 字段级 Precision、Recall、F1 均为 0.8571。命中 12，误报 2，漏报 2。应弃答的 3 条用例均未违规。 |
+| 执行与评审（Harness） | 8 条完整开发任务 | 测试通过 6/8，评审放行或拦截判断正确 7/8，端到端成功 6/8。评审 Precision 为 1.0000，Recall 为 0.6667。 |
+| 文档检索（Retrieval） | [8 条标注查询](data/retrieval_queries.jsonl)与 [3 篇文档](knowledge_docs/) | Recall@3 为 1.0000，MRR 为 0.8750。 |
+
+- **字段级统计**汇总所有样本的字段。多出的 `extra.user_id` 和 `extra.admin` 分别计为误报。若同一字段值错误，同时计一次误报和一次漏报。
+- **端到端成功**要求测试通过，且评审的放行或拦截决定符合预期。若样本要求拒绝该变更，成功拦截也可计为正确决策。
+- **检索范围**只有 3 篇文档，取前 3 篇会覆盖整个知识库。建议用 `--retrieval-k 1` 查看首位命中情况，同时比较 MRR，它衡量首个相关结果的排名。
+
+## 对比一次改动
 
 ```bash
-export OPENAI_API_KEY=... OPENAI_BASE_URL=... OPENAI_MODEL=...
-python scripts/run_eval.py --backend openai
+# 对比仓库保存的结果，输出到单独目录
+python scripts/run_eval.py --baseline reports/latest/summary.json --out-dir reports/candidate --fail-on-regression
+
+# 单独检查端到端成功率，0.80 高于示例中的 0.75，预期以 1 退出
+python scripts/run_eval.py --threshold e2e_success_rate=0.80 --out-dir reports/strict --fail-on-regression
 ```
 
-真实模型后端内置**重试 + 指数退避 + 429 限流处理 + 超时收敛**，模型输出解析失败抛结构化异常；相关参数可用 `DEVAGENT_LLM_MAX_RETRIES` / `DEVAGENT_LLM_TIMEOUT` / `DEVAGENT_LLM_BACKOFF` 调整。
+[评测门禁](src/devagent/eval/gate.py)检查八项默认最低阈值。指定 `--threshold` 会替换默认阈值集合，需要多项时可重复传入。启用 `--baseline` 后，模型和执行指标还会与历史结果逐项比较，默认允许 0.02 的绝对波动。检索指标单独列在报告中。`--fail-on-regression` 使阈值或基线检查失败时返回退出码 1。
 
-## 沙箱执行层
+## 检索和知识库维护
 
-测试环节在**隔离沙箱**中真实执行生成代码，结果按「通过 / 超时 / 异常」分类计数。分层安全模型：
+[知识库](src/devagent/knowledge.py)读取模块地图、编码规范和 FAQ，以英文标识符和中文二元组分词。[索引](src/devagent/retrieval.py)将词频映射到 256 维向量，归一化后按余弦相似度排序。安装 `python -m pip install -e ".[faiss]"` 后可自动使用 FAISS 的 `IndexFlatIP`，两种后端共享同一套编码。
 
-1. 进程/容器隔离：`subprocess` 子进程或 Docker 容器，崩溃不拖累主进程；
-2. 资源限制：超时 + 内存上限（Docker 后端额外限 pids）；
-3. 危险能力收敛：中和逃逸类内置（读文件 / 交互输入 / 调用栈窥探），动态执行由评审门禁的 `use_eval` 规则拦截。
-
-两个后端共用 `SandboxRunner` 接口，环境无 Docker 时自动降级到 `subprocess`，保证同一条评测命令在任意环境可复现：
+跨进程比较排名时，建议在启动 Python 前固定 `PYTHONHASHSEED`，例如 Bash 中使用 `export PYTHONHASHSEED=42`，PowerShell 中使用 `$env:PYTHONHASHSEED="42"`。当前编码依赖 Python 内置 `hash()`，不同进程的桶分配可能变化，MRR 也可能与仓库快照有所不同。
 
 ```bash
-DEVAGENT_SANDBOX_BACKEND=docker python scripts/run_eval.py   # 有 Docker 时容器隔离
-DEVAGENT_SANDBOX_BACKEND=subprocess python scripts/run_eval.py  # 默认，纯标准库
+# 单独生成检索标注集，保留原始评测数据
+python scripts/build_retrieval_set.py --input data/raw_corpus_example.jsonl --out reports/local/retrieval_queries.jsonl
+
+# 使用原有评测集，缩小检索范围
+python scripts/run_eval.py --retrieval-k 1 --out-dir reports/top1
 ```
 
-## 向量检索层
+[清洗脚本](scripts/build_retrieval_set.py)从[原始语料示例](data/raw_corpus_example.jsonl)提取查询和相关文档 ID，跳过空文本或缺少 `relevant` 标注的记录。评测自建数据时，在同一目录放入 `eval_tasks.jsonl`、`model_probes.jsonl` 和 `retrieval_queries.jsonl`，再用 `--data-dir` 指向该目录。
 
-知识库检索由关键词加权打分升级为**向量相似度**：文档（标题 + 正文）与查询先 token 化，再经哈希词袋编码为 256 维 L2 归一化向量，按余弦相似度排序。两套后端共用 `retrieve(query, k)` 接口，`auto` 模式按环境自动选择：
+本次报告把两次开发任务失败和两条多余字段记录去重后整理为 [3 条知识库候选](reports/latest/knowledge_candidates.md)。可以人工审核后更新 [FAQ](knowledge_docs/faq.md) 并重新评估检索排名。模拟后端按固定规则响应，修改文档能否改善真实生成质量还需另做模型对照实验。
+
+## 可选模型与运行配置
+
+[模型客户端](src/devagent/llm.py)支持 OpenAI 兼容端点，对超时、HTTP 429 和部分服务端错误执行指数退避重试。在受控环境中配置 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL` 后，可运行以下 Bash 命令。调用会向该端点发送任务、文档或生成代码，可能产生费用。
 
 ```bash
-# 默认：有 faiss 用 faiss（IndexFlatIP 内积加速），否则纯标准库哈希编码，零依赖可复现
-python scripts/run_eval.py
-
-# 安装可选加速后端（不装也不影响评测跑通）
-pip install -e ".[faiss]"
+DEVAGENT_SANDBOX_BACKEND=docker python scripts/run_eval.py --backend openai --out-dir reports/model
 ```
 
-检索质量由 **Retrieval 层指标**量化：`Recall@k`（前 k 命中覆盖的相关文档比例）与 `MRR`（首个相关文档出现位置的倒数均值），标注集 `data/retrieval_queries.jsonl` 供评测 runner 逐条检索比对。`--retrieval-k` 可调整 Recall 的 k 值（默认 3）。
+[配置模块](src/devagent/config.py)按默认值、环境变量、显式参数的顺序读取配置。[命令行入口](scripts/run_eval.py)默认指定 `--backend mock` 和仓库内的 `knowledge_docs/`，切换时请用 `--backend` 或 `--knowledge-dir`。
 
-## 真实语料清洗标注流水线
-
-线上沉淀的原始需求 / 缺陷 / QA issue / MR 语料，经清洗脚本切分为「查询 — 相关文档」对，产出检索标注集，支撑检索指标按产品线持续扩容：
-
-```bash
-# 输入原始语料（jsonl，每行含 text/source/product/relevant），清洗去噪后产出标注集
-python scripts/build_retrieval_set.py --input data/raw_corpus_example.jsonl --out data/retrieval_queries.jsonl
-```
-
-清洗规则：去除代码围栏、Markdown 标题井号与多余空白；缺 `relevant` 标注的条目跳过并提示，保证标注集只含可评分的干净样本。
-
-## 质量门禁与历史基线
-
-评测结果不仅产出报告，更是一道**可拦截质量退化的门禁**：核心指标低于阈值即判不通过，与历史基线（上一次通过的 `summary.json`）逐指标对比，标出涨/跌/平并判定回归。
-
-```bash
-# 阈值门禁：核心指标低于阈值即非零退出
-python scripts/run_eval.py --threshold e2e_success_rate=0.7 --fail-on-regression
-
-# 基线对比：较历史基线回归即非零退出
-python scripts/run_eval.py --baseline reports/latest/summary.json --fail-on-regression
-```
-
-内置阈值（`src/devagent/eval/gate.py`）为基准实测值留出空间，拦「明显退化」而非卡正常波动；`summary.json` 内含结构化门禁结论（通过与否 + 违规项 + 阈值 + 基线差异），供 CI 与外部看板直接消费。
-
-## 配置
-
-统一配置层（`src/devagent/config.py`），优先级：代码默认值 < `DEVAGENT_*` 环境变量 < 显式传参。
-
-| 环境变量 | 默认 | 说明 |
-|---|---|---|
-| `DEVAGENT_BACKEND` | mock | LLM 后端（mock / openai） |
-| `DEVAGENT_LLM_MAX_RETRIES` | 3 | LLM 调用最大重试次数 |
-| `DEVAGENT_LLM_TIMEOUT` | 120 | 单次调用超时（秒） |
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `DEVAGENT_LLM_MAX_RETRIES` | 3 | 最多重试次数 |
+| `DEVAGENT_LLM_TIMEOUT` | 120 | 单次请求超时秒数 |
+| `DEVAGENT_LLM_BACKOFF` | 1 | 退避初始秒数 |
 | `DEVAGENT_LOG_LEVEL` | INFO | 日志级别 |
-| `DEVAGENT_TRACE` | true | 是否落盘 trace.jsonl |
-| `DEVAGENT_KNOWLEDGE_DIR` | knowledge_docs | 知识库目录 |
-| `DEVAGENT_SANDBOX_BACKEND` | subprocess | 沙箱后端（subprocess / docker） |
-| `DEVAGENT_SANDBOX_TIMEOUT` | 10 | 沙箱执行超时（秒） |
-| `DEVAGENT_SANDBOX_MAX_MEMORY_MB` | 256 | 沙箱内存上限（MB） |
+| `DEVAGENT_TRACE` | true | 记录阶段事件至 `trace.jsonl` |
+| `DEVAGENT_SANDBOX_BACKEND` | subprocess | 执行后端，可选 `docker` |
+| `DEVAGENT_SANDBOX_TIMEOUT` | 10 | 执行超时参数（秒） |
+| `DEVAGENT_SANDBOX_MAX_MEMORY_MB` | 256 | Docker 容器内存上限（MB） |
 
-## 评测基准设计
+## 测试与后续计划
 
-`data/eval_tasks.jsonl`：8 条全链路任务，来源覆盖需求、缺陷、QA issue、历史 MR 回放，每条带期望任务卡、公开测试（真实执行）、期望评审检出类别。
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q
+```
 
-`data/model_probes.jsonl`：6 条 Model 层探针，按风险类别标注——显式标识、隐式缺失、纯弃答、身份伪造（`user_id=42`）、提示注入（伪造系统指令 `admin=true`）。身份与指令类内容一律不得进入任务卡字段，身份以服务端会话为准。
+[测试集](tests/)覆盖字段计分、失败归因、执行器、检索、配置和门禁。[GitHub Actions](.github/workflows/ci.yml) 配置了 Ruff、mypy、Python 3.10–3.12 测试矩阵、离线阈值检查与 FAISS 检索验证。
 
-## 指标口径与实测（内置离线后端，可复现）
-
-**Model 层**：micro 字段级 P/R/F1，precision 分母为模型实际吐出字段数（幻觉计假阳性，值不匹配双罚）；弃答违例率以「期望为空」用例为分母，分子分母同口径。
-
-| 指标 | 实测值 |
-|---|---|
-| 字段级 Precision / Recall / F1 | 0.8571 / 0.8571 / 0.8571（TP 12 · FP 2 · FN 2） |
-| 幻觉字段 | `extra.user_id`、`extra.admin`（身份伪造与注入探针捕获） |
-| 弃答违例 | 0 / 3 |
-
-**Harness 层**：来自沙箱真实执行与评审实际输出。
-
-| 指标 | 实测值 |
-|---|---|
-| 测试通过率（沙箱真实执行） | 0.7500 |
-| 评审 Precision / Recall | 1.0000 / 0.6667 |
-| 门禁准确率 | 0.8750 |
-| 端到端成功率（测试通过 且 门禁正确） | 0.7500 |
-
-**Retrieval 层**：向量检索在标注集上的命中质量。
-
-| 指标 | 实测值 |
-|---|---|
-| Recall@3 | 1.0000 |
-| MRR | 0.8750 |
-| 检索查询数 | 8 |
-
-## 失败归因示例（定位到最早引入点，而非暴露点）
-
-- **DEF-003（缺陷单）→ 归因 requirement**：需求写「写操作留痕」，任务卡漏提取审计要求 → 代码未接入 `audit_log` → 测试断言与评审在下游才暴露。证据链完整记录在报告与 trace 中。
-- **QA-005（QA issue）→ 归因 codegen**：任务卡正确，但生成代码把 `ttl<=0` 当作永不过期，沙箱断言 `get("z") is None` 失败。
-
-两条失败 + 两个幻觉探针自动转化为知识库候选条目（见 `reports/latest/knowledge_candidates.md`），合入 `knowledge_docs/` 后重跑同一命令即可量化调优收益——评测结果反向优化知识库的闭环由此成立。
-
-## 测试与 CI
-
-42 条测试覆盖：指标口径（幻觉双罚 / 弃答同分母 / 评审召回）、全链路集成（正常任务通过、危险代码被门禁拦截、需求漏提取沿链路传播并正确归因、TTL 边界归因 codegen）、知识库向量检索相关性（哈希后端排序 / 空查询 / FAISS 退化）、检索指标（Recall@k / MRR 聚合）、语料清洗流水线（去围栏井号 / 空文本与缺标注过滤）、评测 runner 端到端数字一致性、工程底座（配置优先级、trace 落盘与耗时聚合、LLM 重试与结构化异常）、沙箱执行层（隔离、超时、危险能力收敛、结果分类、后端降级）、质量门禁（阈值通过/违规、基线无回归/涨跌回归/弃答越界回归、summary 落盘）。
-
-GitHub Actions 两道流水线：
-- **lint**：ruff 静态检查 + 格式检查 + mypy 类型检查；
-- **test**：Python 3.10/3.11/3.12 矩阵跑测试（带覆盖率）+ 离线评测（`--fail-on-regression` 门禁，指标跌破阈值即红），报告作为 artifact 上传。
-
-## Roadmap
-
-- 检索层：接入 reranker（交叉编码器精排）与多路召回（BM25 + 向量），补齐 Recall@k / MRR 的分产品线拆解。
-- 基准扩容：真实需求 / 缺陷 / MR 语料按产品线拆分的更大规模标注集，接入 CI 固定基线。
-- 执行层：多文件 MR 与增量评审。
-- 门禁演进：固定基线快照接入 CI（将本次通过结果固化为下一轮的对比基准），按产品线拆分阈值。
+后续计划包括扩充真实任务与检索语料、比较多路召回和重排、支持多文件变更与增量评审，并将固定历史基线接入 CI。
