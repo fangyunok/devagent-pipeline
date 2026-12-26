@@ -15,6 +15,7 @@ Harness 层（端到端运行质量，全部来自真实执行/真实评审输�
 
 from __future__ import annotations
 
+from math import log2
 from typing import Any
 
 
@@ -90,9 +91,20 @@ def summarize_model(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 def recall_at_k(hits: list[str], relevant: list[str], k: int) -> float:
     """Recall@k：前 k 个命中里命中的相关文档数 / 相关文档总数。"""
-    if not relevant:
-        return 0.0
-    return safe_div(len(set(hits[:k]) & set(relevant)), len(relevant))
+    labels = set(relevant)
+    return safe_div(len(set(hits[:k]) & labels), len(labels))
+
+
+def ndcg_at_k(hits: list[str], relevant: list[str], k: int) -> float:
+    """二值相关性 nDCG@k。按实际位置折扣，每篇相关文档最多贡献一次。"""
+    remaining = set(relevant)
+    ideal = sum(1 / log2(rank + 1) for rank in range(1, min(k, len(remaining)) + 1))
+    dcg = 0.0
+    for rank, doc_id in enumerate(hits[:k], start=1):
+        if doc_id in remaining:
+            dcg += 1 / log2(rank + 1)
+            remaining.remove(doc_id)
+    return safe_div(dcg, ideal)
 
 
 def mrr(hits: list[str], relevant: list[str]) -> float:
@@ -105,13 +117,20 @@ def mrr(hits: list[str], relevant: list[str]) -> float:
 
 def summarize_retrieval(records: list[dict[str, Any]], k: int = 3) -> dict[str, Any]:
     """records: [{query, relevant, hits}]，hits 为按相似度降序的文档 id 列表。"""
+    if k < 1:
+        raise ValueError("retrieval k must be positive")
     n = len(records)
+    top_hits = sum(1 for r in records if r["hits"] and r["hits"][0] in r["relevant"])
     return {
         "queries": n,
+        "hit_at_1": round(safe_div(top_hits, n), 4),
         "recall_at_k": round(
             safe_div(sum(recall_at_k(r["hits"], r["relevant"], k) for r in records), n), 4
         ),
-        "mrr": round(safe_div(sum(mrr(r["hits"], r["relevant"]) for r in records), n), 4),
+        "mrr": round(safe_div(sum(mrr(r["hits"][:k], r["relevant"]) for r in records), n), 4),
+        "ndcg_at_k": round(
+            safe_div(sum(ndcg_at_k(r["hits"], r["relevant"], k) for r in records), n), 4
+        ),
     }
 
 

@@ -4,7 +4,7 @@
 同时守住「零三方依赖、开箱即用」的承诺。为此提供两套后端，共用
 ``retrieve(query, k) -> list[str]`` 接口：
 
-- ``HashingVectorIndex``：纯标准库。把 token 通过内置哈希散列到固定维度
+- ``HashingVectorIndex``：纯标准库。把 token 通过 CRC32 映射到固定维度
   的稠密向量，按余弦相似度排序。任意环境可复现，无需任何三方包。
 - ``FaissVectorIndex``：可选加速。安装 faiss-cpu 后走 ``IndexFlatIP``
   内积检索，向量编码与哈希后端一致，仅检索底层不同。
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Protocol
+from zlib import crc32
 
 
 @dataclass
@@ -39,13 +40,12 @@ class VectorIndex(Protocol):
 def _encode(tokens: list[str], dim: int = 256) -> list[float]:
     """把 token 序列编码为 dim 维 L2 归一化向量（哈希词袋）。
 
-    对每个 token 取内置 ``hash`` 的低位，映射到 dim 个桶之一，桶内计数
-    累加；向量最后做 L2 归一化，使内积等价于余弦相似度。``hash`` 对同一
-    进程内相同字符串稳定，编码结果可复现。
+    使用 UTF-8 字节的 CRC32 分桶，避免 Python 的随机哈希种子改变跨进程排名。
+    向量最后做 L2 归一化，使内积等价于余弦相似度。
     """
     vec = [0.0] * dim
     for token in tokens:
-        vec[hash(token) % dim] += 1.0
+        vec[crc32(token.encode("utf-8")) % dim] += 1.0
     norm = sum(v * v for v in vec) ** 0.5
     if norm:
         return [v / norm for v in vec]

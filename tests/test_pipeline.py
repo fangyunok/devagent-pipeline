@@ -1,5 +1,6 @@
 """全链路集成测试：真实执行、门禁拦截、错误传播归因、知识库检索。"""
 
+import json
 import sys
 from pathlib import Path
 
@@ -103,3 +104,30 @@ def test_evaluation_runner_produces_consistent_metrics(tmp_path):
     assert m["abstain_cases"] == 3 and m["abstain_violation_rate"] == 0.0
     assert (tmp_path / "report.md").exists()
     assert (tmp_path / "knowledge_candidates.md").exists()
+    retrieval = summary["retrieval_layer"]
+    details = json.loads((tmp_path / "retrieval_cases.json").read_text(encoding="utf-8"))
+    assert len(details) == retrieval["queries"] == 8
+    assert all(len(row["hits"]) <= 3 for row in details)
+    first_hits = sum(row["hits"][0] in row["relevant"] for row in details)
+    assert retrieval["hit_at_1"] == first_hits / len(details)
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Hit@1" in report and "nDCG@3" in report and "MRR@3" in report
+
+
+def test_paraphrases_use_the_same_corpus_and_a_separate_ranking_report(tmp_path):
+    queries = ROOT / "tests" / "fixtures" / "retrieval_paraphrases.jsonl"
+    summary = run_evaluation(
+        ROOT / "knowledge_docs",
+        ROOT / "data",
+        tmp_path,
+        retrieval_queries=queries,
+        retrieval_k=2,
+    )
+    assert summary["config"]["retrieval_source"] == queries.name
+    assert summary["retrieval_layer"]["queries"] == 12
+    details = json.loads((tmp_path / "retrieval_cases.json").read_text(encoding="utf-8"))
+    assert len({row["query"] for row in details}) == 12
+    available = {path.stem for path in (ROOT / "knowledge_docs").glob("*.md")}
+    assert all(row["relevant"] and set(row["relevant"]) <= available for row in details)
+    assert all(len(row["hits"]) == 2 for row in details)
+    assert summary["harness_layer"]["tasks"] == 8

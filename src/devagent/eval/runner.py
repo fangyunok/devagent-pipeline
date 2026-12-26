@@ -50,7 +50,10 @@ def run_evaluation(
     thresholds: dict[str, float] | None = None,
     baseline: str | Path | None = None,
     retrieval_k: int = 3,
+    retrieval_queries: str | Path | None = None,
 ) -> dict[str, Any]:
+    if retrieval_k < 1:
+        raise ValueError("retrieval_k must be positive")
     data_dir, out_dir = Path(data_dir), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pipeline = DevPipeline(knowledge_dir, backend=backend)
@@ -58,10 +61,13 @@ def run_evaluation(
 
     tasks = load_jsonl(data_dir / "eval_tasks.jsonl")
     probes = load_jsonl(data_dir / "model_probes.jsonl")
+    query_path = (
+        Path(retrieval_queries)
+        if retrieval_queries is not None
+        else data_dir / "retrieval_queries.jsonl"
+    )
     retrieval_set = (
-        load_jsonl(data_dir / "retrieval_queries.jsonl")
-        if (data_dir / "retrieval_queries.jsonl").exists()
-        else []
+        load_jsonl(query_path) if retrieval_queries is not None or query_path.exists() else []
     )
 
     model_records, harness_records, failures, traces = [], [], [], []
@@ -128,6 +134,7 @@ def run_evaluation(
             "eval_tasks": len(tasks),
             "model_probes": len(probes),
             "retrieval_queries": len(retrieval_set),
+            "retrieval_source": query_path.name,
             "retrieval_k": retrieval_k,
         },
         "model_layer": model_metrics,
@@ -144,6 +151,9 @@ def run_evaluation(
     )
     (out_dir / "traces.json").write_text(
         json.dumps(traces, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (out_dir / "retrieval_cases.json").write_text(
+        json.dumps(retrieval_records, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (out_dir / "report.md").write_text(
         _render_report(summary, model_records, harness_records, candidates, explain),
@@ -197,7 +207,8 @@ def _render_report(
         "- test_pass_rate：生成代码在沙箱中真实执行断言的通过率（非模型自述）。",
         "- review P/R：评审检出类别与基准期望类别比对；gate_accuracy：门禁决策与期望一致率。",
         "- e2e_success：测试通过 且 门禁决策正确。",
-        "- Recall@k：检索前 k 命中里覆盖的相关文档比例；MRR：首个相关文档出现位置的倒数均值。",
+        "- Hit@1 衡量首位命中率，Recall@k 衡量前 k 篇覆盖的相关文档比例。",
+        "- MRR@k 取前 k 篇中首个相关结果排名倒数的均值，nDCG@k 衡量全部相关文档的排序质量。",
         "",
         "## 运行配置",
         f"- LLM 后端：{cfg['backend']}；知识库文档：{cfg['knowledge_docs']} 篇",
@@ -223,13 +234,19 @@ def _render_report(
         "",
     ]
     if r is not None:
+        k = cfg.get("retrieval_k", 3)
         lines += [
             "## Retrieval 层（向量检索质量）",
             "| 指标 | 值 |",
             "|---|---|",
-            f"| Recall@{cfg.get('retrieval_k', 3)} | {r['recall_at_k']:.4f} |",
-            f"| MRR | {r['mrr']:.4f} |",
+            f"| Hit@1 | {r['hit_at_1']:.4f} |",
+            f"| Recall@{k} | {r['recall_at_k']:.4f} |",
+            f"| MRR@{k} | {r['mrr']:.4f} |",
+            f"| nDCG@{k} | {r['ndcg_at_k']:.4f} |",
             f"| 检索查询数 | {r['queries']} |",
+            f"| 标注文件 | `{cfg['retrieval_source']}` |",
+            "",
+            "[按查询查看相关文档与命中顺序](retrieval_cases.json)",
             "",
         ]
     lines += [

@@ -1,7 +1,11 @@
 """检索层测试：向量索引、检索指标、语料清洗流水线。"""
 
+import os
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -29,8 +33,9 @@ def test_hashing_index_empty_query_and_empty_index():
     assert idx.retrieve([], k=3) == []
 
 
-def test_build_index_falls_back_to_hashing_without_faiss():
+def test_build_index_falls_back_to_hashing_without_faiss(monkeypatch):
     # 本机无 faiss 时，auto 后端必须退回纯标准库实现，保证零依赖可跑。
+    monkeypatch.setitem(sys.modules, "faiss", None)
     idx = build_index("auto", dim=64)
     assert isinstance(idx, HashingVectorIndex)
     idx.add("doc", ["token"])
@@ -63,6 +68,51 @@ def test_summarize_retrieval_aggregates():
     assert s["queries"] == 2
     assert s["recall_at_k"] == 1.0
     assert s["mrr"] == 0.75  # (1.0 + 0.5) / 2
+
+
+def test_ranking_metrics_respect_cutoff_and_ignore_repeated_labels():
+    records = [
+        {"relevant": ["a", "a"], "hits": ["a", "a", "b"]},
+        {"relevant": ["b"], "hits": ["c", "b", "a"]},
+        {"relevant": ["b"], "hits": ["a", "c", "b"]},
+    ]
+    # Only the first two queries have a relevant hit within the cutoff.
+    result = summarize_retrieval(records, k=2)
+    assert result["recall_at_k"] == 0.6667
+    assert result["hit_at_1"] == 0.3333
+    assert result["mrr"] == 0.5
+    assert result["ndcg_at_k"] == 0.5436  # (1 + 1/log2(3) + 0) / 3
+
+
+def test_ndcg_rewards_ranking_multiple_relevant_documents_first():
+    records = [{"relevant": ["a", "b"], "hits": ["a", "x", "b"]}]
+    result = summarize_retrieval(records, k=3)
+    assert result["recall_at_k"] == result["mrr"] == 1.0
+    assert result["ndcg_at_k"] == 0.9197  # (1 + 1/log2(4)) / (1 + 1/log2(3))
+
+
+def test_ranking_metrics_handle_empty_results_and_reject_invalid_k():
+    metrics = summarize_retrieval([{"hits": [], "relevant": ["x"]}], k=1)
+    assert metrics["hit_at_1"] == metrics["ndcg_at_k"] == metrics["mrr"] == 0
+    assert summarize_retrieval([], k=1)["queries"] == 0
+    with pytest.raises(ValueError, match="positive"):
+        summarize_retrieval([], k=0)
+
+
+def test_retrieval_vectors_are_stable_across_python_hash_seeds():
+    code = (
+        "from devagent.retrieval import _encode; "
+        "print(_encode(['audit', 'log', 'ttl', 'module_map']))"
+    )
+    outputs = [
+        subprocess.check_output(
+            [sys.executable, "-c", code],
+            cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONHASHSEED": seed},
+        )
+        for seed in ("0", "42")
+    ]
+    assert outputs[0] == outputs[1]
 
 
 def test_build_retrieval_set_cleans_and_filters(tmp_path):

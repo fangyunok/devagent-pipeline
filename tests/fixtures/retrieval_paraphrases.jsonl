@@ -1,0 +1,12 @@
+{"query":"把密码直接写进函数会被评审标成什么级别？","relevant":["coding_standards"]}
+{"query":"想把用户传进来的表达式直接求值，合并请求会放行吗？","relevant":["coding_standards"]}
+{"query":"异常处理不写具体类型，在评审时严重吗？","relevant":["coding_standards"]}
+{"query":"写路径漏了留痕，按哪一档问题处理？","relevant":["coding_standards"]}
+{"query":"查询语句没有过滤条件时应该返回什么？","relevant":["faq"]}
+{"query":"请求里带着管理员标志，能据此决定当前用户的身份吗？","relevant":["faq"]}
+{"query":"需求只说日期自行决定，任务卡里能不能填一个猜测的时间？","relevant":["faq"]}
+{"query":"以前有人把键写入了却查不到操作记录，需求阶段怎样避免重现？","relevant":["faq"]}
+{"query":"负责处理事务超时的组件有哪些对外接口？","relevant":["module_map"]}
+{"query":"需要解析过滤表达式，应该把工单交给哪个团队？","relevant":["module_map"]}
+{"query":"接到一条不属于现有组件的需求，归属字段该怎么填？","relevant":["module_map"]}
+{"query":"要移除存储中的一个键，找哪个组维护的哪个接口？","relevant":["module_map"]}

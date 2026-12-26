@@ -56,7 +56,10 @@ def main() -> None:
     parser.add_argument(
         "--retrieval-k", type=int, default=3, help="检索评测 Recall@k 的 k 值，默认 3"
     )
+    parser.add_argument("--retrieval-queries", help="用于本轮检索评测的查询与相关文档标注 JSONL")
     args = parser.parse_args()
+    if args.retrieval_k < 1:
+        parser.error("--retrieval-k 必须为正整数")
 
     summary = run_evaluation(
         args.knowledge_dir,
@@ -67,6 +70,7 @@ def main() -> None:
         thresholds=_parse_thresholds(args.threshold) or None,
         baseline=args.baseline,
         retrieval_k=args.retrieval_k,
+        retrieval_queries=args.retrieval_queries,
     )
 
     gate = summary.get("gate", {})

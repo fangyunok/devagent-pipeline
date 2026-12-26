@@ -63,7 +63,7 @@ python scripts/run_eval.py --backend mock --explain 5 --out-dir reports/local
 
 - **字段级统计**汇总所有样本的字段。多出的 `extra.user_id` 和 `extra.admin` 分别计为误报。若同一字段值错误，同时计一次误报和一次漏报。
 - **端到端成功**要求测试通过，且评审的放行或拦截决定符合预期。若样本要求拒绝该变更，成功拦截也可计为正确决策。
-- **检索范围**只有 3 篇文档，取前 3 篇会覆盖整个知识库。建议用 `--retrieval-k 1` 查看首位命中情况，同时比较 MRR，它衡量首个相关结果的排名。
+- **检索范围**只有 3 篇文档，取前 3 篇会覆盖整个知识库。新报告增加首位命中率 Hit@1 和衡量相关文档整体排名的 nDCG@k。MRR@k 计算前 k 篇中首个相关结果的排名倒数，未命中计 0。可在输出目录的 `retrieval_cases.json` 逐条查看标注和实际排名。
 
 ## 对比一次改动
 
@@ -81,7 +81,17 @@ python scripts/run_eval.py --threshold e2e_success_rate=0.80 --out-dir reports/s
 
 [知识库](src/devagent/knowledge.py)读取模块地图、编码规范和 FAQ，以英文标识符和中文二元组分词。[索引](src/devagent/retrieval.py)将词频映射到 256 维向量，归一化后按余弦相似度排序。安装 `python -m pip install -e ".[faiss]"` 后可自动使用 FAISS 的 `IndexFlatIP`，两种后端共享同一套编码。
 
-跨进程比较排名时，建议在启动 Python 前固定 `PYTHONHASHSEED`，例如 Bash 中使用 `export PYTHONHASHSEED=42`，PowerShell 中使用 `$env:PYTHONHASHSEED="42"`。当前编码依赖 Python 内置 `hash()`，不同进程的桶分配可能变化，MRR 也可能与仓库快照有所不同。
+当前索引对 UTF-8 编码的词元使用 CRC32 分桶，跨进程复现时无需设置 `PYTHONHASHSEED`。上表引用的历史报告使用 Python 内置 `hash()`，排名可能与新结果不同。
+
+### 用不同措辞检查检索排名
+
+[12 条改写查询](tests/fixtures/retrieval_paraphrases.jsonl)覆盖编码规范、历史问题和模块归属，每类 4 条，每条标注 1 篇直接回答问题的文档。下面的命令只更换检索标注，开发任务和模型探针保持不变。
+
+```bash
+python scripts/run_eval.py --retrieval-queries tests/fixtures/retrieval_paraphrases.jsonl --retrieval-k 2 --out-dir reports/paraphrases
+```
+
+用 Python 3.12 和标准库索引回放，首位命中 **7/12**，前两位命中 **11/12**，MRR@2 为 **0.7500**，nDCG@2 为 **0.7936**。例如，[第 11 条查询](tests/fixtures/retrieval_paraphrases.jsonl#L11)询问新组件应如何填写归属字段，答案在[模块地图](knowledge_docs/module_map.md)，但前两位返回了 FAQ 和编码规范。这组小样本便于定位检索失误，不能据此推断线上命中率。
 
 ```bash
 # 单独生成检索标注集，保留原始评测数据
